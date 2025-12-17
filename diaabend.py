@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import queue
 import threading
@@ -11,8 +12,12 @@ from tkinter import ttk, filedialog, messagebox
 
 APP_TITLE = "Diaabend – Bilderordner → MKV (FFmpeg)"
 CONFIG_FILE = "config.ini"
-CONFIG_SECTION = "ffmpeg"
-CONFIG_KEY_DIR = "ffmpeg_dir"
+
+CONFIG_FFMPEG_SECTION = "ffmpeg"
+CONFIG_FFMPEG_KEY_DIR = "ffmpeg_dir"
+
+CONFIG_THEME_SECTION = "theme"
+CONFIG_THEME_KEY_CSS = "css_path"
 
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 
@@ -37,6 +42,8 @@ UNITS = {
 }
 
 
+# ---------------- Helpers ----------------
+
 def is_windows() -> bool:
     return os.name == "nt"
 
@@ -54,31 +61,54 @@ def normalize_for_ffconcat(p: Path) -> str:
 def ensure_config_exists(cfg_path: Path):
     if not cfg_path.exists():
         cfg = configparser.ConfigParser()
-        cfg[CONFIG_SECTION] = {}
-        cfg_path.write_text("", encoding="utf-8")
+        cfg[CONFIG_FFMPEG_SECTION] = {}
+        cfg[CONFIG_THEME_SECTION] = {}
         with cfg_path.open("w", encoding="utf-8") as f:
             cfg.write(f)
 
 
-def load_ffmpeg_dir(cfg_path: Path) -> str | None:
+def read_config(cfg_path: Path) -> configparser.ConfigParser:
     ensure_config_exists(cfg_path)
     cfg = configparser.ConfigParser()
     cfg.read(cfg_path, encoding="utf-8")
-    return cfg.get(CONFIG_SECTION, CONFIG_KEY_DIR, fallback=None)
+    return cfg
+
+
+def write_config(cfg_path: Path, cfg: configparser.ConfigParser):
+    with cfg_path.open("w", encoding="utf-8") as f:
+        cfg.write(f)
+
+
+def load_ffmpeg_dir(cfg_path: Path) -> str | None:
+    cfg = read_config(cfg_path)
+    return cfg.get(CONFIG_FFMPEG_SECTION, CONFIG_FFMPEG_KEY_DIR, fallback=None)
 
 
 def save_ffmpeg_dir(cfg_path: Path, ffdir: str | None):
-    ensure_config_exists(cfg_path)
-    cfg = configparser.ConfigParser()
-    cfg.read(cfg_path, encoding="utf-8")
-    if CONFIG_SECTION not in cfg:
-        cfg[CONFIG_SECTION] = {}
+    cfg = read_config(cfg_path)
+    if CONFIG_FFMPEG_SECTION not in cfg:
+        cfg[CONFIG_FFMPEG_SECTION] = {}
     if ffdir:
-        cfg[CONFIG_SECTION][CONFIG_KEY_DIR] = ffdir
+        cfg[CONFIG_FFMPEG_SECTION][CONFIG_FFMPEG_KEY_DIR] = ffdir
     else:
-        cfg[CONFIG_SECTION].pop(CONFIG_KEY_DIR, None)
-    with cfg_path.open("w", encoding="utf-8") as f:
-        cfg.write(f)
+        cfg[CONFIG_FFMPEG_SECTION].pop(CONFIG_FFMPEG_KEY_DIR, None)
+    write_config(cfg_path, cfg)
+
+
+def load_css_path(cfg_path: Path) -> str | None:
+    cfg = read_config(cfg_path)
+    return cfg.get(CONFIG_THEME_SECTION, CONFIG_THEME_KEY_CSS, fallback=None)
+
+
+def save_css_path(cfg_path: Path, css_path: str | None):
+    cfg = read_config(cfg_path)
+    if CONFIG_THEME_SECTION not in cfg:
+        cfg[CONFIG_THEME_SECTION] = {}
+    if css_path:
+        cfg[CONFIG_THEME_SECTION][CONFIG_THEME_KEY_CSS] = css_path
+    else:
+        cfg[CONFIG_THEME_SECTION].pop(CONFIG_THEME_KEY_CSS, None)
+    write_config(cfg_path, cfg)
 
 
 def validate_ffmpeg_dir(ffdir: str | None) -> tuple[bool, str]:
@@ -130,6 +160,126 @@ def build_concat_file(folder: Path, duration_seconds: float, temp_dir: Path) -> 
     return concat_path
 
 
+# ---------------- CSS → Tkinter theme ----------------
+
+def _parse_css_root_vars(css_text: str) -> dict[str, str]:
+    """
+    Extracts CSS custom properties from :root { --x: y; } blocks.
+    Best-effort and tolerant.
+    """
+    vars_: dict[str, str] = {}
+    # find all :root blocks
+    for m in re.finditer(r":root\s*\{([^}]*)\}", css_text, flags=re.DOTALL | re.IGNORECASE):
+        block = m.group(1)
+        for line in block.split(";"):
+            line = line.strip()
+            if not line:
+                continue
+            mm = re.match(r"(--[A-Za-z0-9\-_]+)\s*:\s*(.+)$", line)
+            if mm:
+                key = mm.group(1).strip()
+                val = mm.group(2).strip()
+                vars_[key] = val
+    return vars_
+
+
+def load_css_vars(css_path: Path) -> dict[str, str]:
+    txt = css_path.read_text(encoding="utf-8", errors="ignore")
+    return _parse_css_root_vars(txt)
+
+
+def pick_var(vars_: dict[str, str], candidates: list[str], default: str | None = None) -> str | None:
+    for c in candidates:
+        if c in vars_:
+            return vars_[c]
+    return default
+
+
+def _clean_color(v: str | None) -> str | None:
+    if not v:
+        return None
+    v = v.strip()
+    # accept #rgb/#rrggbb
+    if re.fullmatch(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})", v):
+        return v
+    # accept rgb(...) / rgba(...)
+    if v.lower().startswith("rgb"):
+        return v
+    # allow named colors (Tk supports some)
+    return v
+
+
+def apply_theme_from_css(app: tk.Tk, style: ttk.Style, css_vars: dict[str, str]):
+    """
+    Best-effort mapping typical CSS vars to ttk widgets.
+    """
+    bg = _clean_color(pick_var(css_vars, ["--bg", "--background", "--color-bg", "--app-bg"], None))
+    surface = _clean_color(pick_var(css_vars, ["--surface", "--panel", "--card", "--color-surface"], None))
+    text = _clean_color(pick_var(css_vars, ["--text", "--fg", "--color-text", "--foreground"], None))
+    muted = _clean_color(pick_var(css_vars, ["--muted", "--text-muted", "--subtle", "--color-muted"], None))
+    primary = _clean_color(pick_var(css_vars, ["--primary", "--accent", "--brand", "--color-primary"], None))
+    border = _clean_color(pick_var(css_vars, ["--border", "--line", "--stroke", "--color-border"], None))
+
+    # reasonable fallbacks so theme still works if only some vars exist
+    if not surface and bg:
+        surface = bg
+    if not text and muted:
+        text = muted
+
+    # Apply to root background (non-ttk widgets use this)
+    if bg:
+        try:
+            app.configure(background=bg)
+        except Exception:
+            pass
+
+    # ttk base
+    # Note: Many ttk elements ignore some options depending on platform/theme.
+    if bg:
+        style.configure("TFrame", background=bg)
+        style.configure("TLabelframe", background=bg)
+        style.configure("TLabelframe.Label", background=bg)
+
+    if text:
+        style.configure("TLabel", foreground=text)
+        if bg:
+            style.configure("TLabel", background=bg)
+        style.configure("TLabelframe.Label", foreground=text)
+
+    # Inputs
+    if surface:
+        style.configure("TEntry", fieldbackground=surface)
+        style.configure("TCombobox", fieldbackground=surface)
+    if text:
+        style.configure("TEntry", foreground=text)
+        style.configure("TCombobox", foreground=text)
+
+    # Buttons
+    if primary:
+        # some themes ignore background; still helps in clam
+        style.configure("TButton", padding=6)
+        try:
+            style.map(
+                "TButton",
+                background=[("active", primary), ("!disabled", primary)],
+                foreground=[("!disabled", "white")],
+            )
+        except Exception:
+            pass
+
+    # Borders (limited in ttk)
+    if border:
+        try:
+            style.configure("TLabelframe", bordercolor=border)
+        except Exception:
+            pass
+
+    # Text widget used for log (not ttk)
+    # We patch it later in App after creation using these vars.
+
+
+# ---------------- Data ----------------
+
 @dataclass
 class JobParams:
     input_folder: Path
@@ -145,21 +295,23 @@ class JobParams:
         return float(self.delay_value) * UNITS[self.delay_unit]
 
 
+# ---------------- App ----------------
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
 
         self.title(APP_TITLE)
-        self.geometry("860x620")
-        self.minsize(820, 580)
+        self.geometry("600x800")
+        self.minsize(600, 800)
 
         self.cfg_path = Path(__file__).with_name(CONFIG_FILE)
 
-        # --- Runtime state ---
+        # Runtime state
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.proc: subprocess.Popen | None = None
 
-        # --- Tk Vars (MÜSSEN vor UI existieren) ---
+        # Tk Vars (MÜSSEN vor UI existieren)
         self.input_dir_var = tk.StringVar()
         self.output_file_var = tk.StringVar()
 
@@ -173,32 +325,50 @@ class App(tk.Tk):
         self.delay_unit_var = tk.StringVar(value="Millisekunden")
 
         self.ffmpeg_dir_var = tk.StringVar(value="(nicht gesetzt)")
+        self.theme_css_var = tk.StringVar(value="(kein Theme)")
+
         self.status_var = tk.StringVar(value="Bereit.")
 
-        # --- UI ---
+        # ttk style/theme
+        self.style = ttk.Style()
+        try:
+            if "clam" in self.style.theme_names():
+                self.style.theme_use("clam")
+        except Exception:
+            pass
+
+        # Menu + UI
         self._build_menu()
         self._build_ui()
 
-        # load config + validate
+        # Apply CSS theme if configured
+        self._startup_apply_css_theme()
+
+        # validate ffmpeg
         self._startup_check_ffmpeg()
 
         # log pump
         self.after(80, self._pump_logs)
 
-    # ---------------- Menu ----------------
+    # -------- Menu --------
 
     def _build_menu(self):
         menubar = tk.Menu(self)
 
         settings_menu = tk.Menu(menubar, tearoff=0)
         settings_menu.add_command(label="FFmpeg-Ordner setzen…", command=self._pick_ffmpeg_dir)
+
+        settings_menu.add_separator()
+        settings_menu.add_command(label="CSS Theme laden…", command=self._pick_css_theme)
+        settings_menu.add_command(label="CSS Theme zurücksetzen", command=self._reset_css_theme)
+
         settings_menu.add_separator()
         settings_menu.add_command(label="Beenden", command=self.destroy)
 
         menubar.add_cascade(label="Einstellungen", menu=settings_menu)
         self.config(menu=menubar)
 
-    # ---------------- UI ----------------
+    # -------- UI --------
 
     def _build_ui(self):
         pad = 10
@@ -209,14 +379,10 @@ class App(tk.Tk):
         top = ttk.Frame(root)
         top.pack(fill="x")
 
-        self._input_frame(top).pack(side="left", fill="x", expand=True, padx=(0, pad))
-        self._output_frame(top).pack(side="left", fill="x", expand=True)
-
-        mid = ttk.Frame(root)
-        mid.pack(fill="x", pady=(pad, 0))
-
-        self._resolution_frame(mid).pack(side="left", fill="x", expand=True, padx=(0, pad))
-        self._timing_frame(mid).pack(side="left", fill="x", expand=True)
+        self._input_frame(top).pack(fill="x", expand=False, pady=(0, pad))
+        self._output_frame(top).pack(fill="x", expand=False, pady=(0, pad))
+        self._resolution_frame(top).pack(fill="x", expand=False, pady=(0, pad))
+        self._timing_frame(top).pack(fill="x", expand=False, pady=(0, pad))
 
         actions = ttk.Frame(root)
         actions.pack(fill="x", pady=(pad, 0))
@@ -261,6 +427,9 @@ class App(tk.Tk):
 
         ttk.Label(inner, text="FFmpeg-Ordner:").grid(row=3, column=0, sticky="w", pady=(10, 0))
         ttk.Label(inner, textvariable=self.ffmpeg_dir_var).grid(row=4, column=0, columnspan=2, sticky="w")
+
+        ttk.Label(inner, text="CSS Theme:").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        ttk.Label(inner, textvariable=self.theme_css_var).grid(row=6, column=0, columnspan=2, sticky="w")
 
         inner.columnconfigure(0, weight=1)
         return lf
@@ -330,7 +499,64 @@ class App(tk.Tk):
 
         return lf
 
-    # ---------------- Settings / Config ----------------
+    # -------- Theme handling --------
+
+    def _startup_apply_css_theme(self):
+        css = load_css_path(self.cfg_path)
+        if not css:
+            self.theme_css_var.set("(kein Theme)")
+            return
+
+        css_path = Path(css)
+        if not css_path.exists():
+            save_css_path(self.cfg_path, None)
+            self.theme_css_var.set("(kein Theme)")
+            self._log(f"CSS Theme nicht gefunden, Eintrag entfernt: {css_path}")
+            return
+
+        try:
+            vars_ = load_css_vars(css_path)
+            apply_theme_from_css(self, self.style, vars_)
+
+            # Patch Text log widget colors if possible
+            bg = _clean_color(pick_var(vars_, ["--bg", "--background", "--color-bg", "--app-bg"], None))
+            fg = _clean_color(pick_var(vars_, ["--text", "--fg", "--color-text", "--foreground"], None))
+            surface = _clean_color(pick_var(vars_, ["--surface", "--panel", "--card", "--color-surface"], None))
+            muted = _clean_color(pick_var(vars_, ["--muted", "--text-muted", "--subtle", "--color-muted"], None))
+
+            if surface:
+                self.log_text.configure(bg=surface)
+            elif bg:
+                self.log_text.configure(bg=bg)
+
+            if fg:
+                self.log_text.configure(fg=fg, insertbackground=fg)
+            elif muted:
+                self.log_text.configure(fg=muted, insertbackground=muted)
+
+            self.theme_css_var.set(css_path.name)
+            self._log(f"CSS Theme angewendet: {css_path}")
+        except Exception as e:
+            self._log(f"CSS Theme konnte nicht angewendet werden: {e}")
+            messagebox.showwarning("Theme-Fehler", f"CSS Theme konnte nicht geladen werden:\n{e}")
+
+    def _pick_css_theme(self):
+        file_ = filedialog.askopenfilename(
+            title="CSS Theme auswählen",
+            filetypes=[("CSS", "*.css"), ("Alle Dateien", "*.*")],
+        )
+        if not file_:
+            return
+        save_css_path(self.cfg_path, file_)
+        self._log(f"CSS Theme gesetzt: {file_}")
+        self._startup_apply_css_theme()
+
+    def _reset_css_theme(self):
+        save_css_path(self.cfg_path, None)
+        messagebox.showinfo("Theme zurückgesetzt", "CSS Theme wurde aus der config.ini entfernt.\nNeustart stellt Default-Look wieder her.")
+        self.theme_css_var.set("(kein Theme)")
+
+    # -------- FFmpeg settings --------
 
     def _startup_check_ffmpeg(self):
         ffdir = load_ffmpeg_dir(self.cfg_path)
@@ -365,7 +591,7 @@ class App(tk.Tk):
         self.ffmpeg_dir_var.set(folder)
         self._log(f"FFmpeg-Ordner gesetzt: {folder}")
 
-    # ---------------- Pickers ----------------
+    # -------- Pickers --------
 
     def _pick_input_folder(self):
         folder = filedialog.askdirectory(title="Ordner mit Einzelbildern auswählen")
@@ -394,7 +620,7 @@ class App(tk.Tk):
         self.output_file_var.set(file_)
         self._log(f"Ausgabedatei: {file_}")
 
-    # ---------------- Resolution logic ----------------
+    # -------- Resolution logic --------
 
     def _apply_preset(self):
         preset = self.preset_var.get()
@@ -426,7 +652,7 @@ class App(tk.Tk):
         self.height_var.set(str(h))
         self._log(f"Auflösung aus erstem Bild: {w}×{h}")
 
-    # ---------------- Run / Stop ----------------
+    # -------- Run / Stop --------
 
     def _on_run(self):
         if self.proc is not None:
@@ -585,7 +811,7 @@ class App(tk.Tk):
         self.btn_run.configure(state="normal")
         self.btn_stop.configure(state="disabled")
 
-    # ---------------- Logging ----------------
+    # -------- Logging --------
 
     def _log(self, msg: str):
         self.log_queue.put(msg)
@@ -605,12 +831,6 @@ class App(tk.Tk):
 
 def main():
     app = App()
-    try:
-        style = ttk.Style()
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-    except Exception:
-        pass
     app.mainloop()
 
 
