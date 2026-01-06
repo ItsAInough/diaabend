@@ -763,9 +763,9 @@ class App(tk.Tk):
                 "-vsync", "vfr",
                 "-vf", vf,
                 "-pix_fmt", "yuv420p",
-                "-c:v", "libx264",
-                "-crf", "18",
-                "-preset", "medium",
+                "-c:v", "libx265",
+                "-crf", "28",
+                "-preset", "slow",
                 str(params.output_file),
             ]
 
